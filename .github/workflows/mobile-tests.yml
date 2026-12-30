@@ -1,0 +1,131 @@
+name: Mobile tests (typecheck, lint, unit, web E2E)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  validate:
+    name: Typecheck, lint and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: murungiusa-commits/appquary-mobile
+          token: ${{ secrets.CI_TOKEN }}
+          path: mobile
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install dependencies
+        working-directory: mobile
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: mobile
+        run: npx tsc --noEmit
+
+      - name: Lint
+        working-directory: mobile
+        run: npx expo lint
+
+      - name: Unit tests
+        working-directory: mobile
+        run: npm run test:unit
+
+  web-e2e:
+    name: Web E2E ${{ matrix.app }}
+    needs: validate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: customer
+            port: 3201
+          - app: developer
+            port: 3202
+          - app: admin
+            port: 3203
+          - app: owner
+            port: 3204
+          - app: finance
+            port: 3205
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: murungiusa-commits/appquary-mobile
+          token: ${{ secrets.CI_TOKEN }}
+          path: mobile
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install dependencies
+        working-directory: mobile
+        run: npm ci
+
+      - name: Write mobile env file
+        working-directory: mobile
+        env:
+          SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY }}
+          API_URL: ${{ secrets.EXPO_PUBLIC_API_URL }}
+        run: |
+          set -euo pipefail
+          cat > .env <<EOF
+          EXPO_PUBLIC_SUPABASE_URL=$SUPABASE_URL
+          EXPO_PUBLIC_SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY
+          EXPO_PUBLIC_API_URL=$API_URL
+          EOF
+
+      - name: Install Playwright Chromium
+        working-directory: mobile
+        run: npx playwright install --with-deps chromium
+
+      - name: Export web build
+        working-directory: mobile
+        run: bash scripts/e2e/export-web.sh ${{ matrix.app }}
+
+      - name: Start static server
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          node scripts/e2e/serve-static.mjs ".e2e-dist/${{ matrix.app }}" ${{ matrix.port }} > static-server.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:${{ matrix.port }}/" > /dev/null 2>&1; then
+              echo "Static server is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          cat static-server.log
+          exit 1
+
+      - name: Run Playwright tests for ${{ matrix.app }}
+        working-directory: mobile
+        run: npx playwright test --project=${{ matrix.app }}
+
+      - name: Upload screenshots and traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-e2e-${{ matrix.app }}
+          path: |
+            mobile/test-results/screenshots
+            mobile/test-results/artifacts
+          if-no-files-found: ignore
