@@ -1,0 +1,129 @@
+name: Android emulator smoke test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+  JAVA_VERSION: "17"
+
+jobs:
+  emulator:
+    name: Build x86_64 APK and smoke test on Android emulator
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: murungiusa-commits/appquary-mobile
+          token: ${{ secrets.CI_TOKEN }}
+          path: mobile
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install dependencies
+        working-directory: mobile
+        run: npm ci
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Install Android platform, build tools and NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.1.12297006" >/dev/null
+          ls "$SDK/platforms" "$SDK/build-tools" "$SDK/ndk"
+
+      - name: Write mobile env file
+        working-directory: mobile
+        env:
+          SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY }}
+          API_URL: ${{ secrets.EXPO_PUBLIC_API_URL }}
+        run: |
+          set -euo pipefail
+          cat > .env <<EOF
+          EXPO_PUBLIC_SUPABASE_URL=$SUPABASE_URL
+          EXPO_PUBLIC_SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY
+          EXPO_PUBLIC_API_URL=$API_URL
+          EOF
+
+      - name: Generate CI signing key
+        run: |
+          set -euo pipefail
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/ci.keystore" \
+            -alias ci \
+            -storepass ciandroid \
+            -keypass ciandroid \
+            -dname "CN=App Quary CI, O=App Quary, C=US" \
+            -keyalg RSA -keysize 2048 -validity 10000 >/dev/null 2>&1
+
+      - name: Build x86_64 release APK
+        working-directory: mobile/android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/ci.keystore
+          ANDROID_KEYSTORE_PASSWORD: ciandroid
+          ANDROID_KEY_ALIAS: ci
+          ANDROID_KEY_PASSWORD: ciandroid
+          EXPO_PUBLIC_SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
+          EXPO_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY }}
+          EXPO_PUBLIC_API_URL: ${{ secrets.EXPO_PUBLIC_API_URL }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon \
+            -PreactNativeArchitectures=x86_64 \
+            -Pandroid.enableMinifyInReleaseBuilds=false
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          src=$(find mobile/android/app/build/outputs/apk/release -name "*.apk" | head -1)
+          test -n "$src"
+          cp "$src" out/customer-x86_64-ci-release.apk
+          ls -la out
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --verbose out/customer-x86_64-ci-release.apk | head -5
+          "$BT/aapt2" dump badging out/customer-x86_64-ci-release.apk | grep -E "^package:|^native-code:" | head -3
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run Android emulator smoke test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: python3 mobile/scripts/e2e/android-smoke.py out/customer-x86_64-ci-release.apk artifacts/emulator
+
+      - name: Upload emulator screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-smoke
+          path: artifacts/emulator
+          if-no-files-found: ignore
